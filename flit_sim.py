@@ -1,6 +1,9 @@
 """
 Ethernet Flit Error Correction Simulation
 
+Repository: https://github.com/tanj/Ethernet-ECC-interleave
+License: MIT
+
 Simulates burst errors in a 544-symbol (5440-bit) Ethernet flit and compares
 three Reed-Solomon correction strategies:
   1. Single RS(544,514) - corrects up to 15 symbols
@@ -8,6 +11,11 @@ three Reed-Solomon correction strategies:
   3. 5-way interleave, 3 symbols each
 
 Error model: p = probability of burst start, q = probability burst continues
+
+Reference:
+  C. Liu, "IEEE802.3dj Work on 200 Gbps per Lane and How Different FEC Options
+  Affect SI", Signal Integrity Journal, January 2024.
+  https://www.signalintegrityjournal.com/articles/3405-200-gbps-ethernet-forward-error-correction-fec-analysis
 """
 
 import numpy as np

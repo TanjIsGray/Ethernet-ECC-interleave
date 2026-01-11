@@ -39,6 +39,11 @@ python flit_sim.py
 1. **poisson_sample.png** - Histogram showing Poisson distribution of burst counts per flit
 2. **failure_rates.png** - Log-log plot of failure rates vs. p for all schemes and q values
 
+## Reference
+
+C. Liu, "IEEE802.3dj Work on 200 Gbps per Lane and How Different FEC Options Affect SI", Signal Integrity Journal, January 2024.
+https://www.signalintegrityjournal.com/articles/3405-200-gbps-ethernet-forward-error-correction-fec-analysis
+
 ## Key Insight
 
 With burst errors (high q), interleaved codes can perform worse than a single code because:
