@@ -1,14 +1,20 @@
 """
-Ethernet Flit Error Correction Simulation
+Ethernet and PCIe Flit Error Correction Simulation
 
-Repository: https://github.com/tanj/Ethernet-ECC-interleave
+Repository: https://github.com/TanjIsGray/Ethernet-ECC-interleave
 License: MIT
 
-Simulates burst errors in a 544-symbol (5440-bit) Ethernet flit and compares
-three Reed-Solomon correction strategies:
+Simulates burst errors in Ethernet and PCIe flits, comparing Reed-Solomon
+correction strategies:
+
+Ethernet (544 symbols × 10 bits = 5440 bits):
   1. Single RS(544,514) - corrects up to 15 symbols
   2. 3-way interleave, 5 symbols each
   3. 5-way interleave, 3 symbols each
+
+PCIe Gen6 (256 symbols × 8 bits = 2048 bits):
+  1. Single RS - corrects up to 3 symbols anywhere
+  2. 3-way interleave, 1 symbol each (3 total correction capacity)
 
 Error model: p = probability of burst start, q = probability burst continues
 
@@ -18,179 +24,237 @@ Reference:
   https://www.signalintegrityjournal.com/articles/3405-200-gbps-ethernet-forward-error-correction-fec-analysis
 """
 
+import argparse
+import ast
 import numpy as np
 import matplotlib.pyplot as plt
-from typing import List
+from dataclasses import dataclass
+from typing import Callable, List
 
-# Flit parameters
-N_SYMBOLS = 544
-BITS_PER_SYMBOL = 10
-N_BITS = N_SYMBOLS * BITS_PER_SYMBOL  # 5440
+# Flit configurations
+@dataclass
+class FlitConfig:
+    name: str
+    n_symbols: int
+    bits_per_symbol: int
+    
+    @property
+    def n_bits(self) -> int:
+        return self.n_symbols * self.bits_per_symbol
 
 
-def simulate_chunk(n_trials: int, p: float, q: float, rng: np.random.Generator) -> tuple:
+ETH_CONFIG = FlitConfig("Ethernet", 544, 10)   # 5440 bits
+PCIE_CONFIG = FlitConfig("PCIe Gen6", 256, 8)  # 2048 bits
+
+P_VALUES = [(1/250) / (2 ** i) for i in range(10)]
+
+
+def parse_trials(s: str) -> int:
+    """Parse trial count with optional k/K or m/M suffix."""
+    s = s.strip().lower()
+    if not s:
+        return 0
+    if s[-1] == 'k':
+        return int(float(s[:-1]) * 1_000)
+    if s[-1] == 'm':
+        return int(float(s[:-1]) * 1_000_000)
+    return int(s)
+
+
+def parse_ratios(s: str) -> List[float]:
+    """Parse burst ratios as Python list literal."""
+    try:
+        result = ast.literal_eval(s)
+        if isinstance(result, (list, tuple)):
+            return [float(x) for x in result]
+        return [float(result)]
+    except (ValueError, SyntaxError) as e:
+        raise argparse.ArgumentTypeError(f"Invalid ratio list: {s}") from e
+
+
+# Core simulation
+def simulate_chunk(n_trials: int, p: float, q: float, cfg: FlitConfig,
+                   rng: np.random.Generator) -> tuple:
     """
-    Vectorized simulation of a chunk of trials for a (p, q) pair.
-    Returns (single_failures, interleave3_failures, interleave5_failures, burst_counts).
+    Vectorized burst error simulation for a chunk of trials.
+    Returns (trial_error_counts, unique_trials, unique_symbols, burst_counts)
+    or just (error_counts, burst_counts) if no corruptions.
     """
-    # Generate burst counts for all trials at once (Poisson)
-    burst_counts = rng.poisson(N_BITS * p, size=n_trials).astype(np.int32)
+    n_bits, n_symbols, bps = cfg.n_bits, cfg.n_symbols, cfg.bits_per_symbol
+    
+    burst_counts = rng.poisson(n_bits * p, size=n_trials).astype(np.int32)
     total_bursts = int(burst_counts.sum())
     
     if total_bursts == 0:
-        return 0, 0, 0, burst_counts
+        return np.zeros(n_trials, dtype=np.int32), burst_counts
     
-    # Map each burst to its trial (int32 sufficient for chunk sizes up to 2B)
     trial_ids = np.repeat(np.arange(n_trials, dtype=np.int32), burst_counts)
-    
-    # Generate all burst starts and lengths at once
-    starts = rng.integers(0, N_BITS, size=total_bursts, dtype=np.int16)
+    starts = rng.integers(0, n_bits, size=total_bursts, dtype=np.int16)
     lengths = rng.geometric(1 - q, size=total_bursts).astype(np.int16)
-    ends = np.minimum(starts + lengths, N_BITS)  # exclusive end
+    ends = np.minimum(starts + lengths, n_bits)
     
-    # Convert to symbol indices
-    start_syms = (starts // BITS_PER_SYMBOL).astype(np.int16)
-    end_syms = ((ends - 1) // BITS_PER_SYMBOL).astype(np.int16)  # inclusive
-    
-    # Number of symbols corrupted by each burst
+    start_syms = (starts // bps).astype(np.int16)
+    end_syms = ((ends - 1) // bps).astype(np.int16)
     syms_per_burst = (end_syms - start_syms + 1).astype(np.int32)
     total_corrupted = int(syms_per_burst.sum())
     
     if total_corrupted == 0:
-        return 0, 0, 0, burst_counts
+        return np.zeros(n_trials, dtype=np.int32), burst_counts
     
-    # Expand to all corrupted (trial, symbol) pairs
-    # Vectorized arange expansion using cumsum trick
-    burst_indices = np.repeat(np.arange(total_bursts, dtype=np.int32), syms_per_burst)
-    cum_syms = np.concatenate([[0], np.cumsum(syms_per_burst)])
-    symbol_offsets = (np.arange(total_corrupted, dtype=np.int32) 
-                      - np.repeat(cum_syms[:-1].astype(np.int32), syms_per_burst))
+    # Expand bursts to individual corrupted symbols
+    burst_idx = np.repeat(np.arange(total_bursts, dtype=np.int32), syms_per_burst)
+    cum = np.concatenate([[0], np.cumsum(syms_per_burst)]).astype(np.int32)
+    offsets = np.arange(total_corrupted, dtype=np.int32) - np.repeat(cum[:-1], syms_per_burst)
     
-    corrupted_symbols = start_syms[burst_indices] + symbol_offsets
-    corrupted_trials = trial_ids[burst_indices]
+    symbols = start_syms[burst_idx] + offsets
+    trials = trial_ids[burst_idx]
     
-    # Deduplicate (trial, symbol) pairs - same symbol hit twice in same trial counts once
-    # Use int64 only for the combined key (trial * 544 + symbol fits in int32 for small chunks)
-    pairs = corrupted_trials.astype(np.int64) * N_SYMBOLS + corrupted_symbols
-    unique_pairs = np.unique(pairs)
-    unique_trials = (unique_pairs // N_SYMBOLS).astype(np.int32)
-    unique_symbols = (unique_pairs % N_SYMBOLS).astype(np.int16)
+    # Deduplicate (trial, symbol) pairs
+    pairs = trials.astype(np.int64) * n_symbols + symbols
+    unique = np.unique(pairs)
+    u_trials = (unique // n_symbols).astype(np.int32)
+    u_symbols = (unique % n_symbols).astype(np.int16)
     
-    # Single RS: count unique corrupted symbols per trial
-    trial_error_counts = np.bincount(unique_trials, minlength=n_trials)
-    single_failures = int(np.sum(trial_error_counts > 15))
-    
-    # Interleaved: count errors per interleave per trial
-    interleave3 = unique_symbols % 3
-    interleave5 = unique_symbols % 5
-    
-    # Create (trial * n_interleave + interleave_idx) keys
-    pairs3 = unique_trials * 3 + interleave3
-    pairs5 = unique_trials * 5 + interleave5
-    
-    counts3 = np.bincount(pairs3, minlength=n_trials * 3).reshape(n_trials, 3)
-    counts5 = np.bincount(pairs5, minlength=n_trials * 5).reshape(n_trials, 5)
-    
-    # Failure if any interleave exceeds its threshold
-    i3_failures = int(np.sum(np.any(counts3 > 5, axis=1)))
-    i5_failures = int(np.sum(np.any(counts5 > 3, axis=1)))
-    
-    return single_failures, i3_failures, i5_failures, burst_counts
+    error_counts = np.bincount(u_trials, minlength=n_trials).astype(np.int32)
+    return error_counts, u_trials, u_symbols, burst_counts
 
 
-def simulate_batch(n_trials: int, p: float, q: float, rng: np.random.Generator, 
-                   chunk_size: int = 1_000_000) -> tuple:
-    """
-    Run simulation in memory-efficient chunks.
-    Returns (single_failures, interleave3_failures, interleave5_failures, mean_bursts).
-    """
-    single_total = 0
-    i3_total = 0
-    i5_total = 0
+def count_interleave_failures(u_trials: np.ndarray, u_symbols: np.ndarray,
+                               n_trials: int, n_interleave: int, t_per: int) -> int:
+    """Count failures for n-way interleaved RS with t_per correction per interleave."""
+    interleave_idx = u_symbols % n_interleave
+    pairs = u_trials * n_interleave + interleave_idx
+    counts = np.bincount(pairs, minlength=n_trials * n_interleave).reshape(n_trials, n_interleave)
+    return int(np.sum(np.any(counts > t_per, axis=1)))
+
+
+# Scheme evaluators
+def eval_ethernet(error_counts: np.ndarray, u_trials: np.ndarray, 
+                  u_symbols: np.ndarray, n_trials: int) -> dict:
+    return {
+        'single': int(np.sum(error_counts > 15)),
+        'i3': count_interleave_failures(u_trials, u_symbols, n_trials, 3, 5),
+        'i5': count_interleave_failures(u_trials, u_symbols, n_trials, 5, 3),
+    }
+
+
+def eval_pcie(error_counts: np.ndarray, u_trials: np.ndarray,
+              u_symbols: np.ndarray, n_trials: int) -> dict:
+    return {
+        'single': int(np.sum(error_counts > 3)),
+        'i3': count_interleave_failures(u_trials, u_symbols, n_trials, 3, 1),
+    }
+
+
+def simulate_batch(n_trials: int, p: float, q: float, cfg: FlitConfig,
+                   evaluator: Callable, rng: np.random.Generator,
+                   chunk_size: int = 1_000_000) -> dict:
+    """Run simulation in chunks, accumulating failure counts."""
+    totals = None
     burst_sum = 0.0
-    
     remaining = n_trials
+    
     while remaining > 0:
         chunk = min(remaining, chunk_size)
-        single_fail, i3_fail, i5_fail, burst_counts = simulate_chunk(chunk, p, q, rng)
-        single_total += single_fail
-        i3_total += i3_fail
-        i5_total += i5_fail
-        burst_sum += burst_counts.sum()
+        result = simulate_chunk(chunk, p, q, cfg, rng)
+        burst_sum += result[-1].sum()
+        
+        if len(result) == 4:
+            counts = evaluator(result[0], result[1], result[2], chunk)
+            if totals is None:
+                totals = {k: 0 for k in counts}
+            for k, v in counts.items():
+                totals[k] += v
         remaining -= chunk
     
-    mean_bursts = burst_sum / n_trials
-    return single_total, i3_total, i5_total, mean_bursts
+    if totals is None:
+        totals = {'single': 0, 'i3': 0, 'i5': 0}
+    totals['mean_bursts'] = burst_sum / n_trials
+    return totals
 
 
-def run_sweep(q: float, n_trials: int, seed: int = 42) -> dict:
-    """
-    Run sweep over p values for a given q.
-    p starts at 1/250 and halves 10 times (10 values total).
-    """
-    rng = np.random.default_rng(seed)
-    p_values = [(1/250) / (2 ** i) for i in range(10)]
-    
-    results = {
-        'p': p_values,
-        'q': q,
-        'mean_bursts': [],
-        'single_failures': [],
-        'interleave3_failures': [],
-        'interleave5_failures': [],
-        'single_rate': [],
-        'interleave3_rate': [],
-        'interleave5_rate': []
-    }
-    
-    for p in p_values:
-        single_fail, i3_fail, i5_fail, mean_bursts = simulate_batch(n_trials, p, q, rng)
+def run_sweep(cfg: FlitConfig, evaluator: Callable, q_values: List[float],
+              n_trials: int, seed: int = 42) -> List[dict]:
+    """Sweep over all (p, q) combinations for a flit configuration."""
+    results = []
+    for q in q_values:
+        rng = np.random.default_rng(seed)
+        row = {'p': P_VALUES, 'q': q, 'failures': []}
         
-        results['mean_bursts'].append(mean_bursts)
-        results['single_failures'].append(single_fail)
-        results['interleave3_failures'].append(i3_fail)
-        results['interleave5_failures'].append(i5_fail)
-        results['single_rate'].append(single_fail / n_trials)
-        results['interleave3_rate'].append(i3_fail / n_trials)
-        results['interleave5_rate'].append(i5_fail / n_trials)
-        
-        print(f"  p={p:.2e}: bursts mean={mean_bursts:.2f}, "
-              f"single={single_fail}/{n_trials:,}, "
-              f"3-way={i3_fail}/{n_trials:,}, "
-              f"5-way={i5_fail}/{n_trials:,}")
-    
+        print(f"\n  q={q}:")
+        for p in P_VALUES:
+            f = simulate_batch(n_trials, p, q, cfg, evaluator, rng)
+            row['failures'].append(f)
+            parts = [f"{k}={v:,}" for k, v in f.items() if k != 'mean_bursts']
+            print(f"    p={p:.2e}: bursts={f['mean_bursts']:.1f}, {', '.join(parts)}")
+        results.append(row)
     return results
 
 
-def plot_poisson_sample(p_values: list, q: float, n_sample: int = 100_000, 
-                        output_file: str = 'poisson_sample.png', seed: int = 99):
-    """
-    Generate a small sample to visualize Poisson distribution of burst counts.
-    """
-    rng = np.random.default_rng(seed)
+# Plotting
+def plot_scheme(ax, results: List[dict], key: str, n_trials: int, colors):
+    """Plot one scheme's failure rates across all q values."""
+    min_rate = 0.5 / n_trials
+    for row, color in zip(results, colors):
+        rates = np.array([f[key] / n_trials for f in row['failures']])
+        plot_rates = np.where(rates > 0, rates, min_rate)
+        zero_mask = rates == 0
+        
+        ax.loglog(P_VALUES, plot_rates, 'o-', color=color, label=f"q={row['q']}", 
+                  markersize=4, alpha=0.8)
+        if np.any(zero_mask):
+            ax.loglog(np.array(P_VALUES)[zero_mask], plot_rates[zero_mask], 'o',
+                      color=color, markersize=6, fillstyle='none', markeredgewidth=1.5)
     
-    # Select subset of p values to show (every 3rd to avoid clutter)
-    indices = list(range(0, len(p_values), 3))
+    ax.set_xlabel('p (burst start probability)')
+    ax.set_ylabel('Failure rate')
+    ax.grid(True, alpha=0.3)
+    ax.invert_xaxis()
+    ax.axhline(y=min_rate, color='gray', linestyle='--', alpha=0.5)
+    ax.legend()
+
+
+def plot_results(results: List[dict], schemes: List[tuple], title: str,
+                 n_trials: int, output_file: str):
+    """Generate failure rate plots for given schemes."""
+    fig, axes = plt.subplots(1, len(schemes), figsize=(6 * len(schemes), 5))
+    if len(schemes) == 1:
+        axes = [axes]
+    
+    colors = plt.cm.viridis(np.linspace(0, 0.8, len(results)))
+    
+    for ax, (key, label) in zip(axes, schemes):
+        plot_scheme(ax, results, key, n_trials, colors)
+        ax.set_title(label)
+    
+    plt.suptitle(title, fontsize=14, y=1.02)
+    plt.tight_layout()
+    plt.savefig(output_file, dpi=150, bbox_inches='tight')
+    plt.show()
+    print(f"Saved {output_file}")
+
+
+def plot_poisson(n_bits: int, output_file: str = 'poisson_sample.png',
+                 n_sample: int = 100_000, seed: int = 99):
+    """Visualize Poisson distribution of burst counts."""
+    rng = np.random.default_rng(seed)
+    indices = list(range(0, len(P_VALUES), 3))
     
     fig, ax = plt.subplots(figsize=(12, 6))
     colors = plt.cm.plasma(np.linspace(0, 0.9, len(indices)))
     
     for idx, color in zip(indices, colors):
-        p = p_values[idx]
-        counts = rng.poisson(N_BITS * p, size=n_sample)
-        
-        # Histogram
-        max_count = max(counts) if len(counts) > 0 and max(counts) > 0 else 1
-        bins = np.arange(0, max_count + 2) - 0.5
-        hist, edges = np.histogram(counts, bins=bins, density=False)
+        p = P_VALUES[idx]
+        counts = rng.poisson(n_bits * p, size=n_sample)
+        bins = np.arange(0, max(counts) + 2) - 0.5
+        hist, edges = np.histogram(counts, bins=bins)
         centers = (edges[:-1] + edges[1:]) / 2
-        
-        ax.plot(centers, hist, 'o-', color=color, label=f'p={p:.1e} (λ={N_BITS*p:.1f})', 
-                markersize=4, alpha=0.8)
+        ax.plot(centers, hist, 'o-', color=color, 
+                label=f'p={p:.1e} (λ={n_bits*p:.1f})', markersize=4, alpha=0.8)
     
-    ax.set_xlabel('Number of burst starts per flit')
-    ax.set_ylabel('Number of trials')
-    ax.set_title(f'Poisson Distribution of Burst Counts ({n_sample:,} samples each)')
+    ax.set_xlabel('Burst starts per flit')
+    ax.set_ylabel('Count')
+    ax.set_title(f'Poisson Distribution ({n_sample:,} samples)')
     ax.legend(loc='upper right')
     ax.grid(True, alpha=0.3)
     ax.set_xlim(left=-0.5)
@@ -198,81 +262,67 @@ def plot_poisson_sample(p_values: list, q: float, n_sample: int = 100_000,
     plt.tight_layout()
     plt.savefig(output_file, dpi=150)
     plt.show()
-    print(f"Saved Poisson plot to {output_file}")
-
-
-def plot_failure_rates(all_results: List[dict], n_trials: int, output_file: str = 'failure_rates.png'):
-    """
-    Plot failure rates vs p for all q values and schemes.
-    Zero-failure points shown at bottom of log scale.
-    """
-    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
-    
-    scheme_keys = ['single_rate', 'interleave3_rate', 'interleave5_rate']
-    scheme_titles = ['Single RS(544,514) t=15', '3-way Interleave t=5 each', '5-way Interleave t=3 each']
-    
-    colors = plt.cm.viridis(np.linspace(0, 0.8, len(all_results)))
-    
-    # Minimum rate for log scale (half of 1/n_trials)
-    min_rate = 0.5 / n_trials
-    
-    for ax, scheme_key, title in zip(axes, scheme_keys, scheme_titles):
-        for result, color in zip(all_results, colors):
-            p_vals = np.array(result['p'])
-            rates = np.array(result[scheme_key])
-            q = result['q']
-            
-            # Replace zeros with min_rate for log plotting, mark differently
-            plot_rates = np.where(rates > 0, rates, min_rate)
-            zero_mask = rates == 0
-            
-            # Plot all points
-            ax.loglog(p_vals, plot_rates, 'o-', color=color, label=f'q={q}', 
-                     markersize=4, alpha=0.8)
-            
-            # Mark zero-failure points with open circles
-            if np.any(zero_mask):
-                ax.loglog(p_vals[zero_mask], plot_rates[zero_mask], 'o', 
-                         color=color, markersize=6, fillstyle='none', markeredgewidth=1.5)
-        
-        ax.set_xlabel('p (burst start probability)')
-        ax.set_ylabel('Failure rate')
-        ax.set_title(title)
-        ax.legend()
-        ax.grid(True, alpha=0.3)
-        ax.invert_xaxis()
-        ax.axhline(y=min_rate, color='gray', linestyle='--', alpha=0.5, label='_zero threshold')
-    
-    plt.tight_layout()
-    plt.savefig(output_file, dpi=150)
-    plt.show()
-    print(f"Saved failure rates plot to {output_file}")
+    print(f"Saved {output_file}")
 
 
 def main():
-    q_values = [0.7, 0.5, 0.3, 0.2, 0.15, 0.1]
-    n_trials = 10_000_000
+    parser = argparse.ArgumentParser(
+        description='Simulate burst error correction for Ethernet and PCIe flits',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python flit_sim.py                              # Default: 10M trials each
+  python flit_sim.py --etherTrials 1M --PCIeTrials 0   # Ethernet only, 1M
+  python flit_sim.py --PCIeTrials 500k --etherTrials 0 # PCIe only, 500K
+  python flit_sim.py --burstRatios "[0.5, 0.3]"        # Custom q values
+""")
+    parser.add_argument('--etherTrials', type=parse_trials, default='10M',
+                        help='Ethernet trials (0 to skip). Default: 10M. Accepts k/M suffix.')
+    parser.add_argument('--PCIeTrials', type=parse_trials, default='10M',
+                        help='PCIe trials (0 to skip). Default: 10M. Accepts k/M suffix.')
+    parser.add_argument('--burstRatios', type=parse_ratios, default=[0.7, 0.5, 0.25],
+                        help='Burst continuation probabilities (q). Default: [0.7, 0.5, 0.25]')
+    args = parser.parse_args()
     
-    print(f"Running Ethernet Flit Error Simulation")
-    print(f"Flit: {N_SYMBOLS} symbols x {BITS_PER_SYMBOL} bits = {N_BITS} bits")
-    print(f"Trials per point: {n_trials:,}")
-    print(f"P values: 10 points from {1/250:.2e} to {(1/250) / 2**9:.2e}")
-    print()
+    q_values = args.burstRatios
+    eth_results, pcie_results = None, None
     
-    all_results = []
-    for q in q_values:
-        print(f"Sweep for q={q}:")
-        results = run_sweep(q, n_trials=n_trials)
-        all_results.append(results)
-        print()
+    # Ethernet
+    if args.etherTrials > 0:
+        cfg = ETH_CONFIG
+        print("=" * 60)
+        print(f"ETHERNET: {cfg.n_symbols} sym × {cfg.bits_per_symbol} bits = {cfg.n_bits} bits")
+        print(f"Trials: {args.etherTrials:,}, q values: {q_values}")
+        print("=" * 60)
+        eth_results = run_sweep(cfg, eval_ethernet, q_values, args.etherTrials)
     
-    # Plot Poisson sample distribution
-    print("Plotting Poisson sample distribution...")
-    plot_poisson_sample(all_results[0]['p'], q_values[0], output_file='poisson_sample.png')
+    # PCIe
+    if args.PCIeTrials > 0:
+        cfg = PCIE_CONFIG
+        print("\n" + "=" * 60)
+        print(f"PCIe Gen6: {cfg.n_symbols} sym × {cfg.bits_per_symbol} bits = {cfg.n_bits} bits")
+        print(f"Trials: {args.PCIeTrials:,}, q values: {q_values}")
+        print("=" * 60)
+        pcie_results = run_sweep(cfg, eval_pcie, q_values, args.PCIeTrials)
     
-    # Plot failure rates
-    print("Plotting failure rates...")
-    plot_failure_rates(all_results, n_trials, 'failure_rates.png')
+    # Plots
+    print("\n" + "=" * 60)
+    print("GENERATING PLOTS")
+    print("=" * 60)
+    
+    if eth_results:
+        plot_poisson(ETH_CONFIG.n_bits)
+        plot_results(eth_results, [
+            ('single', 'Single RS t=15'),
+            ('i3', '3-way Interleave t=5'),
+            ('i5', '5-way Interleave t=3'),
+        ], f'Ethernet ({ETH_CONFIG.n_bits} bits)', args.etherTrials, 'ethernet_failure_rates.png')
+    
+    if pcie_results:
+        plot_results(pcie_results, [
+            ('single', 'Single RS t=3'),
+            ('i3', '3-way Interleave t=1'),
+        ], f'PCIe Gen6 ({PCIE_CONFIG.n_bits} bits)', args.PCIeTrials, 'pcie_failure_rates.png')
 
 
 if __name__ == '__main__':
