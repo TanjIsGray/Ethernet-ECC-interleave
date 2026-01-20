@@ -19,6 +19,8 @@ Monte Carlo simulation comparing Reed-Solomon error correction strategies for Et
 | Scheme | Configuration | Correction Capability |
 |--------|---------------|----------------------|
 | Single | RS t=3 | Up to 3 symbol errors anywhere |
+| Single | RS t=4 | Up to 4 symbol errors anywhere |
+| 2-way Interleave | 2 × RS codes | 2 symbols per interleave (4 total, distributed) |
 | 3-way Interleave | 3 × RS codes | 1 symbol per interleave (3 total, distributed) |
 
 ## Error Model
@@ -30,9 +32,10 @@ Burst starts are Poisson-distributed with λ = p × flit_bits.
 
 ## Simulation Parameters
 
-- **P sweep**: 10 values from 1/250 (4×10⁻³) halving each step
+- **P sweep**: [1e-3, 3e-4, 1e-4, 3e-5, 1e-5, 3e-6, 1e-6]
 - **Q values**: Burst continuation probability (default: 0.7, 0.5, 0.25)
-- **Trials**: 10,000,000 per (p, q) combination (default)
+- **Ethernet trials**: ratio; per-point trials = ratio / p (default ratio 10)
+- **PCIe trials**: ratio; per-point trials = ratio / p (default ratio 10)
 
 ## Usage
 
@@ -45,8 +48,8 @@ python flit_sim.py [options]
 
 | Option | Description |
 |--------|-------------|
-| `--etherTrials N` | Ethernet trials per (p,q) point. Set to 0 to skip. Default: 10M |
-| `--PCIeTrials N` | PCIe trials per (p,q) point. Set to 0 to skip. Default: 10M |
+| `--etherTrials N` | Ethernet trial ratio. Trials per (p,q) point = ratio / p. Set to 0 to skip. Default: 10 |
+| `--PCIeTrials N` | PCIe trial ratio. Trials per p point = ratio / p. Set to 0 to skip. Default: 10 |
 | `--burstRatios LIST` | Burst continuation probabilities (q values). Default: `[0.7, 0.5, 0.25]` |
 
 Trial counts accept `k`/`K` suffix (×1000) or `m`/`M` suffix (×1,000,000).
@@ -54,18 +57,18 @@ Trial counts accept `k`/`K` suffix (×1000) or `m`/`M` suffix (×1,000,000).
 ### Examples
 
 ```bash
-python flit_sim.py                                    # Full run, 10M trials each
-python flit_sim.py --etherTrials 1M --PCIeTrials 1M   # Quick run, 1M trials
+python flit_sim.py                                    # Ethernet ratio 10; PCIe ratio 10
+python flit_sim.py --etherTrials 100 --PCIeTrials 100 # Higher trial ratios
 python flit_sim.py --PCIeTrials 0                     # Ethernet only
-python flit_sim.py --etherTrials 0 --PCIeTrials 500k  # PCIe only, 500K trials
+python flit_sim.py --etherTrials 0 --PCIeTrials 100   # PCIe only, ratio 100
 python flit_sim.py --burstRatios "[0.9, 0.7, 0.5]"    # Custom q values
 ```
 
 ## Output
 
-1. **poisson_sample.png** - Histogram showing Poisson distribution of burst counts per flit
+1. Printed Poisson expected-count table (k=0..9) for each p value
 2. **ethernet_failure_rates.png** - Log-log plot of Ethernet failure rates vs. p for all schemes and q values
-3. **pcie_failure_rates.png** - Log-log plot of PCIe Gen6 failure rates vs. p for all q values
+3. **pcie_failure_rates.png** - Log-log plot of PCIe Gen6 failure rates vs. p for all schemes and q values
 
 ## Reference
 
